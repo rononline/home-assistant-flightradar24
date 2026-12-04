@@ -1,3 +1,7 @@
+// FORK: upstream asserts the English card labels (`Dist`, `Closest`).
+// This fork translates them in the card, so the expectations below read
+// `Afst` and `Dichtstbij`. `Min` stays as it is - see
+// UNTRANSLATED_ON_PURPOSE in tests/test_card_translations.py.
 // Dependency-free card regression tests: node --test tests/test_card_navigation.cjs
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -521,7 +525,7 @@ test('mixed units appear in rows and popups without mutating flight attributes',
   assert.equal(snapshot.distance, '1.25 km');
   assert.equal(snapshot.closest, '0.50 km');
   const html = card.constructor.prototype._popupHtml.call(card, flight);
-  for (const value of ['10000 ft', '100 kts', 'Dist 1.25 km', 'Min 0.50 km']) {
+  for (const value of ['10000 ft', '100 kts', 'Afst 1.25 km', 'Min 0.50 km']) {
     assert.ok(html.includes(value), value);
   }
 });
@@ -549,7 +553,7 @@ test('changing units refreshes existing popup content even while flight position
   assert.equal(f.card._openPopupFlightId, 'test');
   assert.equal(f.card._selectedFlightId, 'test');
   assert.ok(popup.content.includes('10000 ft'));
-  assert.ok(popup.content.includes('Dist 1.25 km'));
+  assert.ok(popup.content.includes('Afst 1.25 km'));
   assert.ok(popup.content.includes('100 kts'));
   assert.ok(!popup.content.includes('3048 m'));
   assert.equal(f.calls.some(call => ['fit', 'view', 'close'].includes(call[0])), false);
@@ -591,8 +595,8 @@ test('changing units patches existing flight list meta without recreating the ro
   card.setConfig({ entity: 'sensor.test' });
   const before = card._flightRowSnapshot(flight);
   const spans = [
-    { textContent: `Dist ${before.distance}` },
-    { textContent: `Closest ${before.closest}` },
+    { textContent: `Afst ${before.distance}` },
+    { textContent: `Dichtstbij ${before.closest}` },
     { textContent: before.speed },
     { textContent: before.altitude },
   ];
@@ -614,8 +618,8 @@ test('changing units patches existing flight list meta without recreating the ro
   });
   const after = card._flightRowSnapshot(flight);
   card._patchFlightRow(row, after, before);
-  assert.equal(spans[0].textContent, 'Dist 1.25 km');
-  assert.equal(spans[1].textContent, 'Closest 0.50 km');
+  assert.equal(spans[0].textContent, 'Afst 1.25 km');
+  assert.equal(spans[1].textContent, 'Dichtstbij 0.50 km');
   assert.equal(spans[2].textContent, '100 kts');
   assert.equal(spans[3].textContent, '10000 ft');
 });
