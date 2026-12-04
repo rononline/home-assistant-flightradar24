@@ -63,6 +63,15 @@ TRANSLATED = {
     'Topografisch',
     'Afst',
     'Dichtstbij',
+    'Kaart tonen',
+    'Kaartthema',
+    'Omtrek van het bewaakte gebied tonen',
+    'Vluchtenlijst schuiven',
+    'Detailniveau lijst',
+    'Selectie wissen bij sluiten van details',
+    'Hoogte-eenheid',
+    'Afstandseenheid',
+    'Snelheidseenheid',
 }
 
 # Text that stays as it is, and why.

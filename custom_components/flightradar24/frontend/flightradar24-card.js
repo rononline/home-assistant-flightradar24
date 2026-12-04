@@ -33,9 +33,94 @@ const MAP_STYLES = {
 };
 const DEFAULT_MAP_STYLE = "osm";
 
+/** Follow HA theme (auto), or force light/dark basemap treatment. */
+const THEME_MODES = {
+  auto: "Auto (follow Home Assistant)",
+  light: "Light",
+  dark: "Dark",
+};
+const DEFAULT_THEME_MODE = "auto";
+/** Raster styles that look wrong on dark dashboards; satellite is left as-is. */
+const DARK_FILTER_STYLES = new Set(["osm", "topo"]);
+
+/** full = city names; compact = IATA codes (less wrapping on narrow dashboards). */
+const DETAIL_LEVELS = {
+  full: "Full (cities + aircraft)",
+  compact: "Compact (IATA + registration)",
+};
+const DEFAULT_DETAIL_LEVEL = "full";
+
+const DISPLAY_UNITS = {
+  altitude_unit: {
+    label: "Hoogte-eenheid",
+    default: "both",
+    options: { both: "Meters and feet", m: "Meters", ft: "Feet" },
+  },
+  distance_unit: {
+    label: "Afstandseenheid",
+    default: "m",
+    options: { m: "Meters", km: "Kilometers", mi: "Miles", nmi: "Nautical miles" },
+  },
+  speed_unit: {
+    label: "Snelheidseenheid",
+    default: "both",
+    options: { both: "km/h and knots", "km/h": "km/h", mph: "mph", kts: "Knots" },
+  },
+};
+const DEFAULT_DISPLAY_UNITS = Object.fromEntries(
+  Object.entries(DISPLAY_UNITS).map(([key, units]) => [key, units.default])
+);
+
+const DISPLAY_UNIT_ALIASES = {
+  altitude_unit: { meters: "m", metre: "m", metres: "m", feet: "ft", foot: "ft" },
+  distance_unit: {
+    meters: "m",
+    metre: "m",
+    metres: "m",
+    kilometers: "km",
+    kilometres: "km",
+    kilometer: "km",
+    kilometre: "km",
+    miles: "mi",
+    mile: "mi",
+    nm: "nmi",
+    nautical: "nmi",
+  },
+  speed_unit: {
+    kmh: "km/h",
+    kmph: "km/h",
+    kph: "km/h",
+    knots: "kts",
+    knot: "kts",
+    kt: "kts",
+  },
+};
+
+function resolveDisplayUnit(key, value) {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  const unit = DISPLAY_UNIT_ALIASES[key]?.[raw] || raw;
+  return Object.keys(DISPLAY_UNITS[key].options).includes(unit)
+    ? unit
+    : DISPLAY_UNITS[key].default;
+}
+
 function resolveMapStyle(value) {
   const key = typeof value === "string" ? value.trim().toLowerCase() : "";
   return MAP_STYLES[key] ? key : DEFAULT_MAP_STYLE;
+}
+
+function resolveThemeMode(value) {
+  const key = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return Object.prototype.hasOwnProperty.call(THEME_MODES, key)
+    ? key
+    : DEFAULT_THEME_MODE;
+}
+
+function resolveDetailLevel(value) {
+  const key = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return Object.prototype.hasOwnProperty.call(DETAIL_LEVELS, key)
+    ? key
+    : DEFAULT_DETAIL_LEVEL;
 }
 
 let leafletLoader = null;
@@ -93,10 +178,17 @@ class Flightradar24Card extends HTMLElement {
       entity,
       show_header: true,
       show_flights: true,
+      scroll_flights: true,
+      show_map: true,
       show_tracks: true,
       show_area_center: true,
+      show_area: true,
       interactive_map: false,
+      clear_selection_on_popup_close: true,
       map_style: DEFAULT_MAP_STYLE,
+      theme_mode: DEFAULT_THEME_MODE,
+      detail_level: DEFAULT_DETAIL_LEVEL,
+      ...DEFAULT_DISPLAY_UNITS,
     };
   }
 
@@ -108,6 +200,7 @@ class Flightradar24Card extends HTMLElement {
     super();
     this._map = null;
     this._mapInitPromise = null;
+    this._resizeObserver = null;
     this._tileLayer = null;
     this._markers = null;
     this._tracks = null;
@@ -127,6 +220,7 @@ class Flightradar24Card extends HTMLElement {
     this._flightRowById = new Map();
     this._flightSnapshotById = new Map();
     this._lastEntity = null;
+    this._lastDarkTiles = null;
   }
 
   setConfig(config) {
@@ -137,13 +231,28 @@ class Flightradar24Card extends HTMLElement {
     const next = {
       show_header: true,
       show_flights: true,
+      scroll_flights: true,
+      show_map: true,
       show_tracks: true,
       show_area_center: true,
+      show_area: true,
       interactive_map: false,
+      clear_selection_on_popup_close: true,
       map_style: DEFAULT_MAP_STYLE,
+      theme_mode: DEFAULT_THEME_MODE,
+      detail_level: DEFAULT_DETAIL_LEVEL,
+      ...DEFAULT_DISPLAY_UNITS,
       ...config,
     };
     next.map_style = resolveMapStyle(next.map_style);
+    next.theme_mode = resolveThemeMode(next.theme_mode);
+    next.detail_level = resolveDetailLevel(next.detail_level);
+    for (const key of Object.keys(DISPLAY_UNITS)) {
+      next[key] = resolveDisplayUnit(key, next[key]);
+    }
+    const unitsChanged = prev && Object.keys(DISPLAY_UNITS).some(
+      (key) => prev[key] !== next[key]
+    );
     if (next.zoom != null && next.zoom !== "") {
       const zoom = Number(next.zoom);
       if (Number.isNaN(zoom)) {
@@ -192,13 +301,22 @@ class Flightradar24Card extends HTMLElement {
       (prev.interactive_map !== this._config.interactive_map ||
         prev.show_header !== this._config.show_header ||
         prev.show_flights !== this._config.show_flights ||
+        prev.scroll_flights !== this._config.scroll_flights ||
+        prev.show_map !== this._config.show_map ||
         prev.show_area_center !== this._config.show_area_center ||
+        prev.show_area !== this._config.show_area ||
         prev.show_tracks !== this._config.show_tracks ||
         prev.zoom !== this._config.zoom ||
         prev.icon_size !== this._config.icon_size ||
-        prev.map_style !== this._config.map_style)
+        prev.map_style !== this._config.map_style ||
+        prev.theme_mode !== this._config.theme_mode ||
+        prev.detail_level !== this._config.detail_level ||
+        unitsChanged)
     ) {
-      if (prev.map_style !== this._config.map_style) {
+      if (
+        prev.map_style !== this._config.map_style ||
+        prev.theme_mode !== this._config.theme_mode
+      ) {
         this._syncTileLayer();
       }
       this._update();
@@ -207,20 +325,53 @@ class Flightradar24Card extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
+    const darkTiles = this._wantsDarkTiles();
+    if (this._map && this._lastDarkTiles !== darkTiles) {
+      this._syncTileLayer();
+    } else {
+      // Satellite keeps light tiles; still refresh popup/attribution chrome.
+      this._applyMapThemeChrome();
+    }
     this._update();
+  }
+
+  _isDarkTheme() {
+    const mode = resolveThemeMode(this._config?.theme_mode);
+    if (mode === "dark") {
+      return true;
+    }
+    if (mode === "light") {
+      return false;
+    }
+    return Boolean(this._hass?.themes?.darkMode);
+  }
+
+  _wantsDarkTiles() {
+    const styleKey = resolveMapStyle(this._config?.map_style);
+    return this._isDarkTheme() && DARK_FILTER_STYLES.has(styleKey);
+  }
+
+  _applyMapThemeChrome() {
+    const mapEl = this.shadowRoot?.getElementById("map");
+    if (mapEl?.classList) {
+      mapEl.classList.toggle("map-dark", this._isDarkTheme());
+    }
   }
 
   getCardSize() {
     const header = this._config?.show_header !== false ? 1 : 0;
     const flights = this._config?.show_flights !== false ? 2 : 0;
-    return 3 + header + flights;
+    const map = this._config?.show_map !== false ? 3 : 0;
+    return Math.max(1, map + header + flights);
   }
 
   getGridOptions() {
+    // Sections recommended size must follow content: a fixed row count clips
+    // the 16:10 map + flight list under the next card (#368).
     return {
       columns: 12,
       min_columns: 6,
-      rows: this.getCardSize(),
+      rows: "auto",
     };
   }
 
@@ -237,6 +388,8 @@ class Flightradar24Card extends HTMLElement {
   }
 
   _destroyMap() {
+    this._resizeObserver?.disconnect();
+    this._resizeObserver = null;
     if (this._map) {
       try {
         this._map.remove();
@@ -315,10 +468,20 @@ class Flightradar24Card extends HTMLElement {
   }
 
   /**
-   * Icon by flight phase: on ground, climbing, descending, or level.
+   * Backend sets aircraft_category via is_helicopter() (callsign / model / ICAO).
+   */
+  _isHelicopter(flight) {
+    return String(flight?.aircraft_category || "").toLowerCase() === "helicopter";
+  }
+
+  /**
+   * List icon: helicopters use mdi:helicopter; airplanes use flight phase.
    * on_ground: 0 in air, 1 on ground. vertical_speed in ft/min.
    */
   _flightIcon(flight) {
+    if (this._isHelicopter(flight)) {
+      return "mdi:helicopter";
+    }
     if (Number(flight.on_ground) === 1 || flight.on_ground === true) {
       return "mdi:airplane-check";
     }
@@ -345,42 +508,101 @@ class Flightradar24Card extends HTMLElement {
     return number.toFixed(digits);
   }
 
-  /** Ground speed: km/h with knots in parentheses. Source unit is knots. */
+  /** Ground speed. Source unit is knots. */
   _formatSpeed(knots) {
     if (knots == null || knots === "") {
       return null;
     }
     const kts = Number(knots);
-    if (Number.isNaN(kts)) {
+    if (!Number.isFinite(kts)) {
       return null;
     }
     const kmh = Math.round(kts * 1.852);
-    return `${kmh} km/h (${Math.round(kts)} kts)`;
+    switch (this._config?.speed_unit) {
+      case "km/h":
+        return `${kmh} km/h`;
+      case "mph":
+        return `${Math.round(kts * 1.852 / 1.609344)} mph`;
+      case "kts":
+        return `${Math.round(kts)} kts`;
+      default:
+        return `${kmh} km/h (${Math.round(kts)} kts)`;
+    }
   }
 
-  /** Altitude: meters with feet in parentheses. Source unit is feet. */
+  /** Altitude. Source unit is feet. */
   _formatAltitude(feet) {
     if (feet == null || feet === "") {
       return null;
     }
     const ft = Number(feet);
-    if (Number.isNaN(ft)) {
+    if (!Number.isFinite(ft)) {
       return null;
     }
     const meters = Math.round(ft * 0.3048);
-    return `${meters} m (${Math.round(ft)} ft)`;
+    switch (this._config?.altitude_unit) {
+      case "m":
+        return `${meters} m`;
+      case "ft":
+        return `${Math.round(ft)} ft`;
+      default:
+        return `${meters} m (${Math.round(ft)} ft)`;
+    }
   }
 
-  /** Distance: meters. Source unit is kilometers. */
+  /** Distance. Source unit is kilometers. */
   _formatDistance(kilometers) {
     if (kilometers == null || kilometers === "") {
       return null;
     }
     const km = Number(kilometers);
-    if (Number.isNaN(km)) {
+    if (!Number.isFinite(km)) {
       return null;
     }
-    return `${Math.round(km * 1000)} m`;
+    switch (this._config?.distance_unit) {
+      case "km":
+        return `${km.toFixed(2)} km`;
+      case "mi":
+        return `${(km / 1.609344).toFixed(2)} mi`;
+      case "nmi":
+        return `${(km / 1.852).toFixed(2)} nmi`;
+      default:
+        return `${Math.round(km * 1000)} m`;
+    }
+  }
+
+  _aircraftLabel(flight) {
+    const model = flight.aircraft_model || flight.aircraft_code || "";
+    const reg = String(flight.aircraft_registration || "").trim();
+    if (model && reg) {
+      return `${model} (${reg})`;
+    }
+    return model || reg || "";
+  }
+
+  _routeEndpointCity(flight, side) {
+    const compact =
+      resolveDetailLevel(this._config?.detail_level) === "compact";
+    if (side === "origin") {
+      if (compact) {
+        return (
+          flight.airport_origin_code_iata || flight.airport_origin_city || ""
+        );
+      }
+      return flight.airport_origin_city || flight.airport_origin_code_iata || "";
+    }
+    if (compact) {
+      return (
+        flight.airport_destination_code_iata ||
+        flight.airport_destination_city ||
+        ""
+      );
+    }
+    return (
+      flight.airport_destination_city ||
+      flight.airport_destination_code_iata ||
+      ""
+    );
   }
 
   /** Display snapshot used to patch flight rows without rebuilding the list. */
@@ -392,13 +614,13 @@ class Flightradar24Card extends HTMLElement {
       label: this._flightLabel(flight),
       fr24Url: this._flightFr24Url(flight) || "",
       icon: this._flightIcon(flight),
-      aircraft: flight.aircraft_model || flight.aircraft_code || "",
+      aircraft: this._aircraftLabel(flight),
       airline: flight.airline_short || flight.airline || "",
-      originCity: flight.airport_origin_city || "",
+      originCity: this._routeEndpointCity(flight, "origin"),
       originCode: String(originCode).length === 2 ? String(originCode).toUpperCase() : "",
       originName:
         flight.airport_origin_country_name || flight.airport_origin_country_code || "",
-      destCity: flight.airport_destination_city || "",
+      destCity: this._routeEndpointCity(flight, "dest"),
       destCode: String(destCode).length === 2 ? String(destCode).toUpperCase() : "",
       destName:
         flight.airport_destination_country_name ||
@@ -406,6 +628,7 @@ class Flightradar24Card extends HTMLElement {
         "",
       depTime: this._flightLegTime(flight, "departure") || "",
       arrTime: this._flightLegTime(flight, "arrival") || "",
+      progress: this._flightProgressInfo(flight),
       distance: this._formatDistance(flight.distance),
       closest: this._formatDistance(flight.closest_distance),
       speed: this._formatSpeed(flight.ground_speed),
@@ -431,26 +654,213 @@ class Flightradar24Card extends HTMLElement {
     return `${hours}:${minutes}`;
   }
 
-  _flightLegTime(flight, leg) {
-    const fields =
-      leg === "departure"
-        ? [
-            "time_real_departure",
-            "time_estimated_departure",
-            "time_scheduled_departure",
-          ]
-        : [
-            "time_real_arrival",
-            "time_estimated_arrival",
-            "time_scheduled_arrival",
-          ];
-    for (const field of fields) {
-      const formatted = this._formatTimestamp(flight[field]);
-      if (formatted) {
-        return formatted;
+  _flightLegFields(leg) {
+    return leg === "departure"
+      ? [
+          "time_real_departure",
+          "time_estimated_departure",
+          "time_scheduled_departure",
+        ]
+      : [
+          "time_real_arrival",
+          "time_estimated_arrival",
+          "time_scheduled_arrival",
+        ];
+  }
+
+  _flightLegTimestamp(flight, leg) {
+    for (const field of this._flightLegFields(leg)) {
+      const value = Number(flight?.[field]);
+      if (Number.isFinite(value) && value > 0) {
+        return value;
       }
     }
     return null;
+  }
+
+  _flightLegTime(flight, leg) {
+    return this._formatTimestamp(this._flightLegTimestamp(flight, leg));
+  }
+
+  _hasPosition(flight) {
+    return (
+      flight &&
+      flight.latitude != null &&
+      flight.longitude != null &&
+      !Number.isNaN(Number(flight.latitude)) &&
+      !Number.isNaN(Number(flight.longitude))
+    );
+  }
+
+  _airportPoint(flight, side) {
+    const latKey =
+      side === "origin"
+        ? "airport_origin_latitude"
+        : "airport_destination_latitude";
+    const lonKey =
+      side === "origin"
+        ? "airport_origin_longitude"
+        : "airport_destination_longitude";
+    if (flight?.[latKey] == null || flight?.[lonKey] == null) {
+      return null;
+    }
+    const lat = Number(flight[latKey]);
+    const lon = Number(flight[lonKey]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      return null;
+    }
+    return [lat, lon];
+  }
+
+  _formatDurationClock(seconds) {
+    if (!Number.isFinite(seconds)) {
+      return null;
+    }
+    const totalMinutes = Math.max(0, Math.round(Math.abs(seconds) / 60));
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+  }
+
+  _formatDistanceKm(kilometers) {
+    if (!Number.isFinite(kilometers) || kilometers < 0) {
+      return null;
+    }
+    // Approximate great-circle estimate — mark with ~ like FR24.
+    return `~${Math.round(kilometers).toLocaleString("en-US")} km`;
+  }
+
+  _haversineKm(lat1, lon1, lat2, lon2) {
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const earthKm = 6371;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 2 * earthKm * Math.asin(Math.min(1, Math.sqrt(a)));
+  }
+
+  /**
+   * FR24-style progress: yellow flown segment + labels
+   * "~3,237 km, 04:10 ago" / "~8,998 km, in 10:34".
+   */
+  _flightProgressInfo(flight) {
+    if (!flight) {
+      return null;
+    }
+    const origin = this._airportPoint(flight, "origin");
+    const destination = this._airportPoint(flight, "destination");
+    const current = this._hasPosition(flight)
+      ? [Number(flight.latitude), Number(flight.longitude)]
+      : null;
+    const now = Date.now() / 1000;
+    const departure = this._flightLegTimestamp(flight, "departure");
+    const arrival = this._flightLegTimestamp(flight, "arrival");
+    const realArrival = Number(flight.time_real_arrival);
+    const onGround =
+      Number(flight.on_ground) === 1 || flight.on_ground === true;
+    const arrived =
+      (Number.isFinite(realArrival) && realArrival > 0) ||
+      (onGround &&
+        arrival != null &&
+        arrival <= now &&
+        departure != null &&
+        departure < now);
+    const departed =
+      (departure != null && departure <= now) ||
+      (current != null && !(onGround && departure != null && departure > now));
+
+    let flownKm = null;
+    let remainKm = null;
+    if (arrived && origin && destination) {
+      flownKm = this._haversineKm(
+        origin[0],
+        origin[1],
+        destination[0],
+        destination[1]
+      );
+      remainKm = 0;
+    } else if (current && origin && destination) {
+      flownKm = this._haversineKm(origin[0], origin[1], current[0], current[1]);
+      remainKm = this._haversineKm(
+        current[0],
+        current[1],
+        destination[0],
+        destination[1]
+      );
+    } else if (current && origin) {
+      flownKm = this._haversineKm(origin[0], origin[1], current[0], current[1]);
+    } else if (current && destination) {
+      remainKm = this._haversineKm(
+        current[0],
+        current[1],
+        destination[0],
+        destination[1]
+      );
+    } else if (origin && destination) {
+      flownKm = 0;
+      remainKm = this._haversineKm(
+        origin[0],
+        origin[1],
+        destination[0],
+        destination[1]
+      );
+    } else {
+      return null;
+    }
+
+    const flown = flownKm != null ? Math.max(0, flownKm) : 0;
+    const remain = remainKm != null ? Math.max(0, remainKm) : 0;
+    const total = flown + remain;
+    let percent = 0;
+    if (arrived) {
+      percent = 100;
+    } else if (total > 0) {
+      percent = Math.min(100, Math.max(0, (flown / total) * 100));
+    }
+
+    let leftLabel = "";
+    if (flownKm != null) {
+      const dist = this._formatDistanceKm(flown);
+      if (departed && departure != null && now >= departure) {
+        const ago = this._formatDurationClock(now - departure);
+        leftLabel = ago ? `${dist}, ${ago} ago` : dist;
+      } else {
+        leftLabel = dist;
+      }
+    }
+
+    let rightLabel = "";
+    if (arrived) {
+      rightLabel =
+        remainKm != null ? `${this._formatDistanceKm(0)}, Arrived` : "Arrived";
+    } else if (remainKm != null) {
+      const dist = this._formatDistanceKm(remain);
+      let until = null;
+      if (!departed && departure != null && departure > now) {
+        until = departure - now;
+      } else if (arrival != null && arrival > now) {
+        until = arrival - now;
+      } else if (arrival != null && arrival <= now) {
+        rightLabel = `${dist}, Arriving`;
+      }
+      if (until != null) {
+        const clock = this._formatDurationClock(until);
+        rightLabel = clock ? `${dist}, in ${clock}` : dist;
+      } else if (!rightLabel) {
+        rightLabel = dist;
+      }
+    }
+
+    if (!leftLabel && !rightLabel) {
+      return null;
+    }
+    return {
+      percent: Math.round(percent * 10) / 10,
+      leftLabel,
+      rightLabel,
+    };
   }
 
   _flightFr24Url(flight) {
@@ -459,9 +869,30 @@ class Flightradar24Card extends HTMLElement {
     }
     const id =
       flight.id != null && flight.id !== "" ? String(flight.id).trim() : "";
-    const slug = String(
-      flight.callsign || flight.flight_number || flight.aircraft_registration || ""
-    ).trim();
+    const flightNumber = String(flight.flight_number || "").trim();
+    const callsign = String(flight.callsign || "").trim();
+    const reg = String(flight.aircraft_registration || "").trim();
+    const rawType = String(flight.tracked_type || "").toLowerCase();
+
+    // Schedule entries use flight-number pages; callsign/id live URLs 404.
+    if (rawType === "schedule" || rawType === "scheduled") {
+      const slug = flightNumber || callsign;
+      if (slug) {
+        return `https://www.flightradar24.com/data/flights/${encodeURIComponent(
+          slug.toLowerCase()
+        )}`;
+      }
+      if (reg) {
+        return `https://www.flightradar24.com/data/aircraft/${encodeURIComponent(reg)}`;
+      }
+      return null;
+    }
+
+    if (rawType === "aircraft" && reg) {
+      return `https://www.flightradar24.com/data/aircraft/${encodeURIComponent(reg)}`;
+    }
+
+    const slug = callsign || flightNumber || reg;
     if (id && slug) {
       return `https://fr24.com/${encodeURIComponent(slug)}/${encodeURIComponent(id)}`;
     }
@@ -673,6 +1104,54 @@ class Flightradar24Card extends HTMLElement {
     }
   }
 
+  _setProgress(row, snap) {
+    const info = snap.progress;
+    let progress = row.querySelector(":scope > .flight-progress");
+    if (!info) {
+      if (progress) {
+        progress.remove();
+      }
+      return;
+    }
+    if (!progress) {
+      progress = document.createElement("div");
+      progress.className = "flight-progress";
+      progress.innerHTML = `
+        <div class="flight-progress-track">
+          <div class="flight-progress-flown"></div>
+          <div class="flight-progress-plane" aria-hidden="true"></div>
+        </div>
+        <div class="flight-progress-labels">
+          <span class="flight-progress-left"></span>
+          <span class="flight-progress-right"></span>
+        </div>
+      `;
+      const meta = row.querySelector(":scope > .flight-meta");
+      if (meta) {
+        row.insertBefore(progress, meta);
+      } else {
+        row.appendChild(progress);
+      }
+    }
+    const flown = progress.querySelector(".flight-progress-flown");
+    const plane = progress.querySelector(".flight-progress-plane");
+    const left = progress.querySelector(".flight-progress-left");
+    const right = progress.querySelector(".flight-progress-right");
+    const pct = `${info.percent}%`;
+    if (flown && flown.style.width !== pct) {
+      flown.style.width = pct;
+    }
+    if (plane && plane.style.left !== pct) {
+      plane.style.left = pct;
+    }
+    if (left && left.textContent !== info.leftLabel) {
+      left.textContent = info.leftLabel;
+    }
+    if (right && right.textContent !== info.rightLabel) {
+      right.textContent = info.rightLabel;
+    }
+  }
+
   _setMeta(row, snap) {
     const stats = [
       snap.distance != null ? `Afst ${snap.distance}` : "",
@@ -771,9 +1250,11 @@ class Flightradar24Card extends HTMLElement {
       if (!route) {
         route = document.createElement("div");
         route.className = "flight-route";
+        const progressEl = row.querySelector(":scope > .flight-progress");
         const meta = row.querySelector(":scope > .flight-meta");
-        if (meta) {
-          row.insertBefore(route, meta);
+        const before = progressEl || meta;
+        if (before) {
+          row.insertBefore(route, before);
         } else {
           row.appendChild(route);
         }
@@ -797,6 +1278,18 @@ class Flightradar24Card extends HTMLElement {
         this._setRouteEndpoint(route, "dest", snap);
       }
       this._syncRouteSep(route);
+    }
+
+    const prevProgress = prev?.progress;
+    const nextProgress = snap.progress;
+    if (
+      !prev ||
+      prevProgress?.percent !== nextProgress?.percent ||
+      prevProgress?.leftLabel !== nextProgress?.leftLabel ||
+      prevProgress?.rightLabel !== nextProgress?.rightLabel ||
+      !!prevProgress !== !!nextProgress
+    ) {
+      this._setProgress(row, snap);
     }
 
     if (
@@ -878,6 +1371,17 @@ class Flightradar24Card extends HTMLElement {
    * rows, remove rows that left the sensor. Never replaces the whole list
    * via innerHTML — that destroyed flag <img> nodes and caused #306 flicker.
    */
+  _syncFlightsListScroll(flightsEl) {
+    if (!flightsEl?.classList) {
+      return;
+    }
+    // false = grow with content (no inner scrollbar); default keeps 280px cap.
+    flightsEl.classList.toggle(
+      "no-scroll",
+      this._config?.scroll_flights === false
+    );
+  }
+
   _renderFlightsList(flights, { scrollToSelected = false } = {}) {
     const flightsEl = this.shadowRoot?.getElementById("flights");
     if (!flightsEl || this._config?.show_flights === false) {
@@ -885,6 +1389,7 @@ class Flightradar24Card extends HTMLElement {
     }
     this._bindFlightsList(flightsEl);
     flightsEl.style.display = "flex";
+    this._syncFlightsListScroll(flightsEl);
 
     // Shell rebuild leaves detached nodes in the maps — drop them.
     if (this._flightRowById.size) {
@@ -1018,7 +1523,16 @@ class Flightradar24Card extends HTMLElement {
         width: 100%;
         height: 100%;
       }
-      /* HA dark themes inherit light text; force readable OSM credit. */
+      #map.map-dark {
+        background: #1f1f1f;
+      }
+      /* Dark OSM/topo tiles without a key-gated dark provider (#366). */
+      .map-tiles-dark {
+        filter: brightness(0.6) invert(1) contrast(3) hue-rotate(200deg)
+          saturate(0.3) brightness(0.7);
+      }
+      /* Light default: HA dark themes inject light text, so keep opaque light
+         surfaces with dark type (same approach as the aircraft popup, #310). */
       .leaflet-control-attribution {
         background: rgba(255, 255, 255, 0.9);
         color: #333;
@@ -1032,6 +1546,22 @@ class Flightradar24Card extends HTMLElement {
       .leaflet-control-attribution a {
         color: #0078a8;
       }
+      /* Match HA map card dark chrome when theme_mode wants dark (#366). */
+      #map.map-dark .leaflet-control-attribution {
+        background: rgba(28, 28, 28, 0.75);
+        color: #fff;
+      }
+      #map.map-dark .leaflet-control-attribution a {
+        color: rgba(255, 255, 255, 0.85);
+      }
+      #map.map-dark .leaflet-bar a {
+        background-color: #1c1c1c;
+        color: #fff;
+        border-bottom-color: #313131;
+      }
+      #map.map-dark .leaflet-bar a:hover {
+        background-color: #313131;
+      }
       .warning, .empty {
         padding: 16px;
         color: var(--secondary-text-color);
@@ -1043,6 +1573,10 @@ class Flightradar24Card extends HTMLElement {
         gap: 10px;
         max-height: 280px;
         overflow: auto;
+      }
+      .flights.no-scroll {
+        max-height: none;
+        overflow: visible;
       }
       .flight {
         border-top: 1px solid var(--divider-color);
@@ -1082,6 +1616,7 @@ class Flightradar24Card extends HTMLElement {
         text-decoration: underline;
       }
       .flight-route,
+      .flight-progress,
       .flight-meta {
         display: flex;
         flex-wrap: wrap;
@@ -1091,6 +1626,52 @@ class Flightradar24Card extends HTMLElement {
         margin-left: 26px;
         color: var(--secondary-text-color);
         font-size: 0.85rem;
+      }
+      .flight-progress {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 4px;
+        max-width: calc(100% - 26px);
+      }
+      .flight-progress-track {
+        position: relative;
+        height: 4px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--secondary-text-color) 28%, transparent);
+        overflow: visible;
+      }
+      .flight-progress-flown {
+        height: 100%;
+        border-radius: 999px;
+        background: #f5c518;
+        width: 0%;
+      }
+      .flight-progress-plane {
+        position: absolute;
+        top: 50%;
+        width: 10px;
+        height: 10px;
+        margin-left: -5px;
+        border-radius: 50%;
+        background: var(--primary-text-color, #212121);
+        border: 2px solid #f5c518;
+        box-sizing: border-box;
+        transform: translateY(-50%);
+        pointer-events: none;
+      }
+      .flight-progress-labels {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 0.78rem;
+        line-height: 1.3;
+      }
+      .flight-progress-left,
+      .flight-progress-right {
+        color: var(--secondary-text-color);
+      }
+      .flight-progress-right {
+        text-align: right;
       }
       .flight-route .route-endpoint {
         display: inline-flex;
@@ -1244,6 +1825,27 @@ class Flightradar24Card extends HTMLElement {
         margin: 0 5px;
         opacity: 0.55;
       }
+      /* Dark map chrome: opaque dark bubble + light type (#366 follow-up).
+         Hardcoded colours avoid HA theme vars painting light-on-light again. */
+      #map.map-dark .leaflet-popup-content-wrapper,
+      #map.map-dark .leaflet-popup-tip {
+        background: #1c1c1c;
+        color: #e8e8e8;
+        box-shadow: 0 3px 14px rgba(0, 0, 0, 0.55);
+      }
+      #map.map-dark .leaflet-container .leaflet-popup-content,
+      #map.map-dark .fr-popup,
+      #map.map-dark .popup-title {
+        color: #e8e8e8;
+      }
+      #map.map-dark .popup-meta,
+      #map.map-dark .popup-route,
+      #map.map-dark .popup-stats {
+        color: #b0b0b0;
+      }
+      #map.map-dark .popup-fr24-link {
+        color: #64b5f6;
+      }
     `;
   }
 
@@ -1373,6 +1975,13 @@ class Flightradar24Card extends HTMLElement {
     this._markers = L.layerGroup().addTo(this._map);
     this._tracks = L.layerGroup().addTo(this._map);
     this._markerById = new Map();
+    // Observe #map (fills .map-wrap): section layout and aspect-ratio changes
+    // resize the map node itself, so wrap-level observation is unnecessary.
+    this._resizeObserver?.disconnect();
+    this._resizeObserver = new ResizeObserver(() => {
+      this._map?.invalidateSize({ debounceMoveend: true });
+    });
+    this._resizeObserver.observe(mapEl);
     // Leaflet needs a tick after being inserted into shadow DOM.
     requestAnimationFrame(() => this._map?.invalidateSize());
     return this._map;
@@ -1385,6 +1994,7 @@ class Flightradar24Card extends HTMLElement {
     const L = window.L;
     const styleKey = resolveMapStyle(this._config?.map_style);
     const style = MAP_STYLES[styleKey];
+    const darkTiles = this._wantsDarkTiles();
     if (this._tileLayer) {
       try {
         this._map.removeLayer(this._tileLayer);
@@ -1404,15 +2014,35 @@ class Flightradar24Card extends HTMLElement {
     if (style.subdomains) {
       options.subdomains = style.subdomains;
     }
+    if (darkTiles) {
+      // className is applied to tile <img>s only — markers/tracks stay unfiltered.
+      options.className = "map-tiles-dark";
+    }
     this._tileLayer = L.tileLayer(style.url, options).addTo(this._map);
+    this._lastDarkTiles = darkTiles;
+    this._applyMapThemeChrome();
   }
 
-  _planeIcon(L, heading) {
-    const rotation =
-      heading == null || Number.isNaN(Number(heading)) ? 0 : Number(heading);
+  /**
+   * Map marker SVG. Airplanes rotate with heading (art points north at 0°).
+   * Helicopters stay upright — mdi:helicopter is a side elevation, so rotating
+   * it by heading looks upside-down.
+   */
+  _planeIcon(L, flight) {
+    const heading = flight?.heading;
+    const helicopter = this._isHelicopter(flight);
+    const rotation = helicopter
+      ? 0
+      : heading == null || Number.isNaN(Number(heading))
+        ? 0
+        : Number(heading);
     const size = this._configuredIconSize();
     const svgSize = Math.max(8, size - 2);
     const anchor = size / 2;
+    // Airplane: Material airplane. Helicopter: mdi-helicopter (always upright).
+    const path = helicopter
+      ? "M3,3H17V5H3V3M23,6V10.5L14.75,12.2C14.91,12.6 15,13.04 15,13.5C15,14.9 14.18,16.1 13,16.66V17L13,19H16V21H4A3,3 0 0,1 1,18V17H3V18A1,1 0 0,0 4,19H5V16.74C3.25,16.13 2,14.46 2,12.5C2,10 4,8 6.5,8H9V6H11V8H21V6H23M11,19V17H7V19H11M7.5,10C6.12,10 5,10.9 5,12C5,13.1 6.12,14 7.5,14C8.88,14 10,13.1 10,12C10,10.9 8.88,10 7.5,10Z"
+      : "M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z";
     return L.divIcon({
       className: "ac-icon",
       iconSize: [size, size],
@@ -1420,11 +2050,19 @@ class Flightradar24Card extends HTMLElement {
       html: `
         <div class="ac-marker" style="width:${size}px;height:${size}px;transform: rotate(${rotation}deg)">
           <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="width:${svgSize}px;height:${svgSize}px">
-            <path d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"/>
+            <path d="${path}"/>
           </svg>
         </div>
       `,
     });
+  }
+
+  _markerIconKey(flight) {
+    if (this._isHelicopter(flight)) {
+      // Upright icon — heading does not affect the glyph.
+      return "1";
+    }
+    return `0:${String(flight?.heading ?? "")}`;
   }
 
   _removeAreaCenterMarker(map = this._map) {
@@ -1433,6 +2071,13 @@ class Flightradar24Card extends HTMLElement {
     }
     this._areaCenterMarker = null;
     this._areaCenterMarkerPos = null;
+  }
+
+  _removeAreaRect(map = this._map) {
+    if (this._areaRect && map) {
+      map.removeLayer(this._areaRect);
+    }
+    this._areaRect = null;
   }
 
   _areaCenterIcon(L) {
@@ -1479,6 +2124,26 @@ class Flightradar24Card extends HTMLElement {
       zIndexOffset: 1000,
     }).addTo(map);
     this._areaCenterMarkerPos = posKey;
+  }
+
+  /**
+   * Optional blue outline/tint for the monitored area. Geographic bounds and
+   * the viewport still update when this overlay is hidden.
+   */
+  _syncAreaOverlay(L, map, areaBounds, boundsKey) {
+    if (this._config.show_area === false) {
+      this._removeAreaRect(map);
+      return;
+    }
+    if (this._areaRect && boundsKey === this._lastBoundsKey) {
+      return;
+    }
+    this._removeAreaRect(map);
+    this._areaRect = L.rectangle(areaBounds, {
+      color: "#03a9f4",
+      weight: 2,
+      fillOpacity: 0.06,
+    }).addTo(map);
   }
 
   _flightId(flight) {
@@ -1544,14 +2209,10 @@ class Flightradar24Card extends HTMLElement {
   _popupHtml(flight) {
     const number = this._flightLabel(flight);
     const fr24Url = this._flightFr24Url(flight);
-    const aircraft = flight.aircraft_model || flight.aircraft_code || "";
+    const aircraft = this._aircraftLabel(flight);
     const airline = flight.airline_short || flight.airline || "";
-    const origin =
-      flight.airport_origin_city || flight.airport_origin_code_iata || "";
-    const dest =
-      flight.airport_destination_city ||
-      flight.airport_destination_code_iata ||
-      "";
+    const origin = this._routeEndpointCity(flight, "origin");
+    const dest = this._routeEndpointCity(flight, "dest");
     const route = [origin, dest].filter(Boolean).join(" → ");
     const headMeta = [aircraft, airline]
       .filter(Boolean)
@@ -1755,6 +2416,8 @@ class Flightradar24Card extends HTMLElement {
     this._syncAreaCenterMarker(L, map, parsed);
 
     const boundsKey = `${parsed.south},${parsed.west},${parsed.north},${parsed.east}`;
+    this._syncAreaOverlay(L, map, areaBounds, boundsKey);
+
     const configuredZoom = this._configuredZoom();
     const viewportKey = `${boundsKey}|zoom:${configuredZoom ?? "auto"}`;
     if (viewportKey !== this._lastViewportKey) {
@@ -1771,15 +2434,6 @@ class Flightradar24Card extends HTMLElement {
           const widthFactor = lonSpan * Math.cos((parsed.lat * Math.PI) / 180);
           mapWrap.style.aspectRatio = `${widthFactor} / ${latSpan}`;
         }
-
-        if (this._areaRect) {
-          map.removeLayer(this._areaRect);
-        }
-        this._areaRect = L.rectangle(areaBounds, {
-          color: "#03a9f4",
-          weight: 2,
-          fillOpacity: 0.06,
-        }).addTo(map);
 
         this._areaBounds = areaBounds;
         this._areaMaxBounds = areaBounds.pad(0.02);
@@ -1813,12 +2467,14 @@ class Flightradar24Card extends HTMLElement {
     const flightsKey = [
       this._config.show_tracks !== false ? "tracks:1" : "tracks:0",
       `icon:${this._configuredIconSize()}`,
+      `units:${this._config.altitude_unit}|${this._config.distance_unit}|${this._config.speed_unit}`,
       `selected:${this._selectedFlightId || ""}`,
       ...positioned.map((flight) => {
         const trackLen = Array.isArray(flight.coordinates)
           ? flight.coordinates.length
           : 0;
-        return `${this._flightId(flight)}:${flight.latitude}:${flight.longitude}:${flight.heading ?? ""}:${trackLen}`;
+        const heli = this._isHelicopter(flight) ? "1" : "0";
+        return `${this._flightId(flight)}:${flight.latitude}:${flight.longitude}:${flight.heading ?? ""}:${trackLen}:heli:${heli}`;
       }),
     ].join("|");
     if (flightsKey === this._lastFlightsKey) {
@@ -1867,7 +2523,7 @@ class Flightradar24Card extends HTMLElement {
 
       if (!marker) {
         marker = L.marker(latLng, {
-          icon: this._planeIcon(L, flight.heading),
+          icon: this._planeIcon(L, flight),
           title: this._flightLabel(flight),
         });
         marker.bindPopup(popupHtml, {
@@ -1895,6 +2551,14 @@ class Flightradar24Card extends HTMLElement {
           if (this._openPopupFlightId === flightId) {
             this._openPopupFlightId = null;
           }
+          if (
+            this._config.clear_selection_on_popup_close !== false &&
+            this._selectedFlightId === flightId
+          ) {
+            this._selectedFlightId = null;
+            this._syncFlightListSelection();
+            this._drawTracks(L, this._positionedFlights || []);
+          }
           this._lockMapToArea(map, { animate: true });
         });
         marker.on("click", (event) => {
@@ -1903,16 +2567,16 @@ class Flightradar24Card extends HTMLElement {
             scrollList: this._config?.interactive_map !== true,
           });
         });
-        marker._frHeading = String(flight.heading ?? "");
+        marker._frIconKey = this._markerIconKey(flight);
         marker._frPopupHtml = popupHtml;
         this._markers.addLayer(marker);
         this._markerById.set(flightId, marker);
       } else {
         marker.setLatLng(latLng);
-        const headingKey = String(flight.heading ?? "");
-        if (marker._frHeading !== headingKey) {
-          marker._frHeading = headingKey;
-          marker.setIcon(this._planeIcon(L, flight.heading));
+        const iconKey = this._markerIconKey(flight);
+        if (marker._frIconKey !== iconKey) {
+          marker._frIconKey = iconKey;
+          marker.setIcon(this._planeIcon(L, flight));
         }
         // Update content without tearing down an open popup.
         if (marker._frPopupHtml !== popupHtml) {
@@ -1988,6 +2652,7 @@ class Flightradar24Card extends HTMLElement {
       ? state.attributes.flights
       : [];
 
+    const mapEnabled = this._config.show_map !== false;
     if (!parsed) {
       if (mapWrap) mapWrap.style.display = "none";
       if (warningEl) {
@@ -1995,6 +2660,9 @@ class Flightradar24Card extends HTMLElement {
         warningEl.textContent =
           "Deze entiteit heeft nog geen geldig bounds-attribuut.";
       }
+    } else if (!mapEnabled) {
+      if (mapWrap) mapWrap.style.display = "none";
+      if (warningEl) warningEl.style.display = "none";
     } else {
       if (mapWrap) mapWrap.style.display = "block";
       if (warningEl) warningEl.style.display = "none";
@@ -2099,8 +2767,20 @@ class Flightradar24CardEditor extends HTMLElement {
         <span>Vluchtenlijst tonen</span>
       </div>
       <div class="row check">
+        <input type="checkbox" id="scroll_flights" ${this._config.scroll_flights !== false ? "checked" : ""} />
+        <span>Vluchtenlijst schuiven</span>
+      </div>
+      <div class="row check">
+        <input type="checkbox" id="show_map" ${this._config.show_map !== false ? "checked" : ""} />
+        <span>Kaart tonen</span>
+      </div>
+      <div class="row check">
         <input type="checkbox" id="show_tracks" ${this._config.show_tracks !== false ? "checked" : ""} />
         <span>Vluchtpaden tonen</span>
+      </div>
+      <div class="row check">
+        <input type="checkbox" id="show_area" ${this._config.show_area !== false ? "checked" : ""} />
+        <span>Omtrek van het bewaakte gebied tonen</span>
       </div>
       <div class="row check">
         <input type="checkbox" id="show_area_center" ${this._config.show_area_center !== false ? "checked" : ""} />
@@ -2110,6 +2790,10 @@ class Flightradar24CardEditor extends HTMLElement {
         <input type="checkbox" id="interactive_map" ${this._config.interactive_map === true ? "checked" : ""} />
         <span>Kaart slepen en knijpzoomen toestaan</span>
       </div>
+      <div class="row check">
+        <input type="checkbox" id="clear_selection_on_popup_close" ${this._config.clear_selection_on_popup_close !== false ? "checked" : ""} />
+        <span>Selectie wissen bij sluiten van details</span>
+      </div>
       <div class="row">
         <label>Kaartstijl</label>
         <select id="map_style">
@@ -2118,6 +2802,32 @@ class Flightradar24CardEditor extends HTMLElement {
               const selected =
                 resolveMapStyle(this._config.map_style) === key ? "selected" : "";
               return `<option value="${key}" ${selected}>${style.label}</option>`;
+            })
+            .join("")}
+        </select>
+      </div>
+      <div class="row">
+        <label>Kaartthema</label>
+        <select id="theme_mode">
+          ${Object.entries(THEME_MODES)
+            .map(([key, label]) => {
+              const selected =
+                resolveThemeMode(this._config.theme_mode) === key ? "selected" : "";
+              return `<option value="${key}" ${selected}>${label}</option>`;
+            })
+            .join("")}
+        </select>
+      </div>
+      <div class="row">
+        <label>Detailniveau lijst</label>
+        <select id="detail_level">
+          ${Object.entries(DETAIL_LEVELS)
+            .map(([key, label]) => {
+              const selected =
+                resolveDetailLevel(this._config.detail_level) === key
+                  ? "selected"
+                  : "";
+              return `<option value="${key}" ${selected}>${label}</option>`;
             })
             .join("")}
         </select>
@@ -2146,6 +2856,21 @@ class Flightradar24CardEditor extends HTMLElement {
           value="${this._config.icon_size != null ? this._escape(String(this._config.icon_size)) : ""}"
         />
       </div>
+      ${Object.entries(DISPLAY_UNITS)
+        .map(([key, units]) => `
+          <div class="row">
+            <label for="${key}">${units.label}</label>
+            <select id="${key}">
+              ${Object.entries(units.options)
+                .map(([unit, label]) => {
+                  const selected = resolveDisplayUnit(key, this._config[key]) === unit ? "selected" : "";
+                  return `<option value="${unit}" ${selected}>${label}</option>`;
+                })
+                .join("")}
+            </select>
+          </div>
+        `)
+        .join("")}
     `;
 
     const mount = this.shadowRoot.getElementById("entity-picker");
@@ -2189,11 +2914,29 @@ class Flightradar24CardEditor extends HTMLElement {
       });
     });
 
+    this.shadowRoot.getElementById("scroll_flights").addEventListener("change", (event) => {
+      this._fireConfigChanged({
+        ...this._config,
+        scroll_flights: event.target.checked,
+      });
+    });
+
+    this.shadowRoot.getElementById("show_map").addEventListener("change", (event) => {
+      this._fireConfigChanged({
+        ...this._config,
+        show_map: event.target.checked,
+      });
+    });
+
     this.shadowRoot.getElementById("show_tracks").addEventListener("change", (event) => {
       this._fireConfigChanged({
         ...this._config,
         show_tracks: event.target.checked,
       });
+    });
+
+    this.shadowRoot.getElementById("show_area").addEventListener("change", (event) => {
+      this._fireConfigChanged({ ...this._config, show_area: event.target.checked });
     });
 
     this.shadowRoot.getElementById("show_area_center").addEventListener("change", (event) => {
@@ -2207,12 +2950,42 @@ class Flightradar24CardEditor extends HTMLElement {
       this._fireConfigChanged({ ...this._config, interactive_map: event.target.checked });
     });
 
+    this.shadowRoot.getElementById("clear_selection_on_popup_close").addEventListener("change", (event) => {
+      this._fireConfigChanged({
+        ...this._config,
+        clear_selection_on_popup_close: event.target.checked,
+      });
+    });
+
     this.shadowRoot.getElementById("map_style").addEventListener("change", (event) => {
       this._fireConfigChanged({
         ...this._config,
         map_style: resolveMapStyle(event.target.value),
       });
     });
+
+    this.shadowRoot.getElementById("theme_mode").addEventListener("change", (event) => {
+      this._fireConfigChanged({
+        ...this._config,
+        theme_mode: resolveThemeMode(event.target.value),
+      });
+    });
+
+    this.shadowRoot.getElementById("detail_level").addEventListener("change", (event) => {
+      this._fireConfigChanged({
+        ...this._config,
+        detail_level: resolveDetailLevel(event.target.value),
+      });
+    });
+
+    for (const key of Object.keys(DISPLAY_UNITS)) {
+      this.shadowRoot.getElementById(key).addEventListener("change", (event) => {
+        this._fireConfigChanged({
+          ...this._config,
+          [key]: resolveDisplayUnit(key, event.target.value),
+        });
+      });
+    }
 
     this.shadowRoot.getElementById("zoom").addEventListener("change", (event) => {
       const newConfig = { ...this._config };
